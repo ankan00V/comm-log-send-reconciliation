@@ -1,106 +1,91 @@
 # Comm-Log Send Reconciliation: target_base = 22
 
-A naive `COUNT(*)` on the send log gives **30**. Finance's official `target_base`
-for merchant 501's Diwali campaigns in October 2026 is **22**. This repo explains
-the gap between those two numbers. Every adjustment is listed in the order I
-found I needed it, and I left one wrong turn in the bridge on purpose. Each
-number on the bridge is re-derived independently and tested against mutated
-copies of the database.
+Merchant **501**, **October 2026**, all **Diwali** campaigns. A naive `COUNT(*)`
+on the send log gives **30**. Finance's `target_base` is **22**. This repo
+reproduces the 22 and explains the gap.
 
----
-
-## TL;DR
-
-| | |
+| Deliverable | Where |
 |---|---|
-| Naive `COUNT(*)` on `communication_log` | **30** |
-| Final reconciled `target_base` | **22** |
-| The real adjustments | −4 sends under an unapproved campaign, −4 retry attempts collapsed into their chains |
-| Run everything | `./run_all.sh` |
-| Final query | `queries/03_target_base.sql` |
-| Independent cross-check + sensitivity | `queries/04_verify_ground_truth.sql` → `PASS` |
-| Behavioral tests | `tests/test_reconciliation.py` → `19/19 PASS` |
-
-## How to run
+| 1. Reconciliation bridge | [below](#1-reconciliation-bridge) · runnable: [`queries/02_bridge_steps.sql`](queries/02_bridge_steps.sql) |
+| 2. Final SQL | [below](#2-final-sql) · runnable: [`queries/03_target_base.sql`](queries/03_target_base.sql) |
+| 3. What surprised me | [below](#3-what-surprised-me) |
 
 ```bash
-sqlite3 data/comm_log.db < queries/01_diagnostics.sql         # the investigation
-sqlite3 data/comm_log.db < queries/02_bridge_steps.sql        # bridge, step by step
-sqlite3 data/comm_log.db < queries/03_target_base.sql         # final answer (22)
-sqlite3 data/comm_log.db < queries/04_verify_ground_truth.sql # must print PASS
-python3 tests/test_reconciliation.py                          # behavioral checks
+./run_all.sh     # runs every query + the test suite; needs sqlite3 (>= 3.25) and python3
 ```
-You can also run everything at once with `./run_all.sh`. It needs only `sqlite3`
-(3.25 or later) and Python 3.
-
-`data/` is exactly as it shipped with the assignment (`comm_log.db` plus the
-matching CSVs). `generate_dataset.py`, also from the assignment folder,
-regenerates both.
 
 ---
 
-## Reconciliation bridge
+## 1. Reconciliation bridge
 
-The bridge starts from the most naive query you could write against this data.
-Adjustments appear in the order I found I needed them.
+Steps are listed in the order I found I needed them. Step 3 is a wrong turn I
+left in on purpose.
 
 | Step | Description | Result | Reason |
 |---|---|---|---|
-| 0 | Naive count: `SELECT COUNT(*) FROM communication_log` | **30** | Starting point, with no filters at all. |
-| 1 | Restrict to the stated scope: `merchant_id = 501`, `sent_time` in Oct-2026, `communication_type = '2'`, campaign name contains "Diwali" | 30 | I checked the scope instead of assuming it. It removes 0 rows here, and the bridge shows that honestly. |
-| 2 | Keep only sends under reportable campaigns: `creation_status IN ('approved','aborted','resumed','stopped')` AND `processing_status = 'processed'`, judged **per campaign** | **26** (−4) | Campaign **9004** is still `approval_awaiting`, but it has 4 sends in the log (ids 14–17, C11–C14). The send pipeline ran ahead of approval, and Finance doesn't report unapproved campaigns. |
-| 3 | ~~`COUNT(DISTINCT customer_id)`~~: **wrong turn, kept on purpose** | **21** | 26 was still 4 too high and the log clearly repeats customers, so global distinct was the obvious next try. It removed 5 rows and undershot by 1. That told me there are two different kinds of repeat, and they can't be treated the same way. |
-| 4 | Deduplicate per **underlying communication**: walk `parent_id` to each campaign's chain root. A retry family counts each customer once. A standalone campaign counts every send. | **22 = FINAL** (−4 vs step 2) | 4 of the 5 repeats are **retries** (C2: 9001→9002; C3: 9001→9002→9003; D1: 9201→9202), meaning the same communication re-attempted, so each collapses to one. The 5th is C20 sent twice on **standalone** 9101 (Oct 10 and Oct 20). The data dictionary says every send under a standalone campaign is its own event, so both count. |
+| 0 | Naive `SELECT COUNT(*) FROM communication_log` | **30** | Starting point, with no filters. |
+| 1 | Scope: merchant 501, `sent_time` in Oct-2026, `communication_type = '2'`, Diwali campaigns | 30 | Checked rather than assumed. Every row is already in scope. |
+| 2 | Keep only reportable campaigns: finalized `creation_status` AND `processing_status = 'processed'` | **26** | 9004 is `approval_awaiting` but already has 4 sends (C11–C14), and unapproved campaigns aren't reported. |
+| 3 | ~~`COUNT(DISTINCT customer_id)`~~ (**wrong turn**) | 21 | This was the obvious fix for repeated customers, but it undershoots by 1, so the repeats are not all the same kind. |
+| 4 | Dedupe per underlying communication: one per customer per retry chain; every send counts on standalone campaigns | **22** ✅ | Removes the 4 retry attempts (C2, C3 ×2, D1) and keeps C20's 2 independent sends on standalone 9101. |
+| **final** | | **22** | 10 (chain 9001→9002→9003) + 5 (chain 9201→9202) + 7 (standalone 9101) |
 
-### How I investigated: what didn't match, and what I checked next
+### How I investigated
 
-- **Scope first** (D1–D2). Before adjusting anything, I checked whether the naive
-  number was even scoped correctly. All 30 rows are merchant 501, type `'2'`, and
-  October 2026, and all 7 campaigns are Diwali campaigns. That step changes nothing.
-- **Campaign state** (D3–D4). The data dictionary defines a reporting gate, so I
-  joined the log to `campaign`. Campaign 9004 is `approval_awaiting` but already
-  has 4 sends. 9004 is a *child of an approved campaign* (9001), so the gate has
-  to be checked per campaign and can't be inherited from the family root. That
-  took me from 30 to 26.
-- **Repeats** (D7–D8). 26 was still 4 above Finance's number. The obvious fix,
-  `COUNT(DISTINCT customer_id)`, gave 21, which undershot. I listed the repeated
-  rows and found two different things. C2, C3, and D1 appear across *different*
-  campaigns linked by `parent_id`: those are retries of one communication. C20
-  appears twice on the *same* campaign 9101, which has no parent and no children:
-  that's a standalone re-target. The dictionary treats these in opposite ways, so
-  the dedupe key has to be (chain root, customer) for families and the individual
-  send for standalone campaigns. Result: 10 + 5 + 7 = **22**.
-- **Failed sends** (D9, and part 2 of `04`). I wasn't sure whether
-  `delivery_status = 1100` rows should be filtered out. I checked, and all 4
-  failures are exactly the 4 retry repeats that step 4 removes. Each one is a
-  customer who was attempted again later in the same chain. Because of that
-  overlap, "filter to delivered" also gives 22 on this data. I decided **not** to
-  make it the rule, for three reasons:
-  1. The metric's unit is "a customer per underlying communication", and a
-     customer attempted three times is still one customer.
-  2. The standalone rule counts *every* send, with no mention of delivery.
-  3. A delivered-only filter would over-count as soon as a customer was
-     delivered twice inside one chain (a mutation test checks this: 23 vs 22).
+Query numbers D1–D10 refer to [`queries/01_diagnostics.sql`](queries/01_diagnostics.sql).
 
-  The sensitivity check shows that both readings of "reached" give 22 here.
-  "Does a customer who fails every attempt in a chain count?" is still a question
-  I'd confirm with Finance.
+1. **Scope** (D1–D2). First, I checked whether the naive count was even scoped
+   correctly. All 30 rows are merchant 501, type `'2'`, and Oct 2026, and all 7
+   campaigns are Diwali campaigns. The scope filter changes nothing.
+2. **Campaign state** (D3–D4). The data dictionary defines a reporting gate, so
+   I joined the log to `campaign`. 9004 is still `approval_awaiting`, yet 4 of
+   its sends are logged as delivered. 9004 is a *child of an approved campaign*
+   (9001), so the gate has to be checked **per campaign** and can't be inherited
+   from the chain root. That took me from 30 to 26.
+3. **Repeated customers** (D7–D8). 26 was still 4 too high.
+   `COUNT(DISTINCT customer_id)` removed 5 rows and gave 21, one too few. When I
+   listed the repeats, they turned out to be two different things:
+   - C2, C3, and D1 appear across *different* campaigns linked by `parent_id`.
+     These are **retries** of one communication, so each counts once.
+   - C20 appears twice on the *same* campaign, 9101, which has no parent and no
+     children. That's a **standalone re-target**, and the data dictionary says
+     every send under a standalone campaign is its own event, so both count.
 
-### Where the 22 comes from (per underlying communication)
+   So the dedupe key is (chain root, customer) for retry chains and the
+   individual send for standalone campaigns. That gives **22**.
+4. **Failed sends** (D9, and part 2 of `04`). Should `delivery_status = 1100`
+   rows be filtered out? All 4 failures are exactly the 4 retry attempts that
+   step 4 already removes, so a "delivered only" filter would also give 22 here.
+   That's a coincidence, and I didn't make it the rule, for three reasons:
+   - The metric counts customers per communication.
+   - The standalone rule counts every send, with no mention of delivery.
+   - A delivered-only filter would over-count if a customer were delivered twice
+     in one chain. A test covers this case: that rule would give 23, mine gives 22.
 
-| Root campaign | Kind | Qualifying sends |
+   Both readings give 22 on this data. Whether a customer who fails *every*
+   attempt in a chain should count is something I'd confirm with Finance.
+
+### Where the 22 comes from
+
+| Root campaign | Kind | Counted |
 |---|---|---|
-| 9001 Diwali Cart Recovery (retries 9002, 9003; 9004 excluded) | retry family | 10 (C1–C10, once each: C2 took 2 attempts, C3 took 3) |
-| 9101 Diwali Flash Sale: Standalone | standalone | 7 (C21–C25 once, **C20 twice**) |
-| 9201 Diwali Wave 2 (retry 9202) | retry family | 5 (D1–D5, once each: D1 took 2 attempts) |
+| 9001 Cart Recovery (retries 9002, 9003; 9004 excluded) | retry chain | 10: C1–C10 once each (C2 took 2 attempts, C3 took 3) |
+| 9101 Flash Sale | standalone | 7: C21–C25 once, **C20 twice** |
+| 9201 Wave 2 (retry 9202) | retry chain | 5: D1–D5 once each (D1 took 2 attempts) |
 | **Total** | | **22** |
-
-The second result set of `queries/03_target_base.sql` prints this per customer,
-including each customer's attempt path, for example `9001:1100 9002:1100 9003:900`.
 
 ---
 
-## Final SQL
+## 2. Final SQL
+
+Run it against the database:
+
+```bash
+sqlite3 data/comm_log.db < queries/03_target_base.sql
+```
+
+The file also prints a per-customer breakdown showing each customer's attempt
+path, e.g. `9001:1100 9002:1100 9003:900`.
 
 ```sql
 WITH RECURSIVE
@@ -145,73 +130,51 @@ SELECT 'target_base' AS metric, COUNT(*) AS value FROM qualifying_send;
 -- -> 22
 ```
 
-The `queries/` folder also contains:
+### How I verified it
 
-- `01_diagnostics.sql`: the D1–D10 checks referenced above.
-- `02_bridge_steps.sql`: each bridge step as a runnable, labeled query.
-- `04_verify_ground_truth.sql`: an independent re-derivation. It walks the chain
-  bottom-up and uses `ROW_NUMBER()` instead of `DISTINCT`, then checks the
-  identity `30 − 4 non-reportable − 4 retry repeats = 22` and prints `PASS`. It
-  also runs the delivery-status sensitivity check described above.
-
-`tests/test_reconciliation.py` re-derives every bridge step from the raw CSVs in
-pure Python, without SQL. It then compares the SQL's per-customer output with
-that derivation row by row. Finally, it runs mutation tests on corrupted copies
-of the database. Each mutation targets one adjustment and asserts the exact
-number the logic must return. For example:
-
-| Mutation | Result |
-|---|---|
-| Approve 9004 | 26 |
-| Detach 9003 from its chain | 23 |
-| Give 9101 a retry child | 21 |
-| Rename 9101 so it isn't a Diwali campaign | 15 |
-
-Because every adjustment moves the number when its input changes, none of them
-is decorative.
+- **Independent cross-check.** [`queries/04_verify_ground_truth.sql`](queries/04_verify_ground_truth.sql)
+  re-derives 22 a different way. It walks the chains bottom-up and uses
+  `ROW_NUMBER()`, then checks that `30 − 4 non-reportable − 4 retry attempts = 22`
+  and prints `PASS`. It also runs the delivery-status sensitivity check from
+  step 4 of the investigation.
+- **Tests.** [`tests/test_reconciliation.py`](tests/test_reconciliation.py)
+  (19 checks, standard library only) does three things:
+  - re-derives every bridge step from the CSVs in plain Python;
+  - compares the SQL's per-customer output with that derivation row by row;
+  - runs mutation tests. Each mutation targets one adjustment and must change the
+    result exactly as predicted: approving 9004 gives 26, detaching 9003 from its
+    chain gives 23, giving 9101 a retry child gives 21, and renaming 9101 so it
+    isn't a Diwali campaign gives 15.
 
 ---
 
-## What surprised me in the data
+## 3. What surprised me
 
-The biggest surprise was that the send pipeline and the approval process
-disagree. Campaign 9004 is still `approval_awaiting`, yet four of its sends are
-already in `communication_log` as *delivered* (Oct 6), and each one used a
-billing credit. A count taken from the log alone includes sends Finance would
-never report, and nothing in the log flags them. You only find them by joining
-campaign state. It's also subtle that 9004 is a child of an *approved* campaign,
-so eligibility has to be judged per campaign rather than inherited down the
-retry chain.
-
-Second, repeated customer rows mean two opposite things. C20's two sends on
-standalone 9101 are independent events and must **both** count. The repeats of
-C2, C3, and D1 across 9001→9002→9003 and 9201→9202 are the *same* communication
-being retried and must count **once**. Over-deduplicating (21) is as wrong as
-not deduplicating (26).
-
-Finally, the four failed sends line up exactly with the four retry repeats. That
-makes a "delivered only" filter land on 22 by coincidence, even though it
-measures something different. Because two different rules give the right answer
-here, I wanted a test that separates them.
+The send pipeline and approval process disagree. Campaign 9004 is still
+`approval_awaiting`, yet 4 of its sends are already logged as delivered, each
+billed a credit. Nothing in the log flags them; you only see the problem by
+joining campaign state. Also, 9004 is a retry of an *approved* campaign, so
+eligibility can't be inherited down a chain. Repeated customer rows mean two
+opposite things: C20's two sends on standalone 9101 both count, while the
+C2/C3/D1 repeats across retry chains count once. Over-deduplicating (21) is as
+wrong as not deduplicating (26). Finally, the 4 failed sends are exactly the 4
+retry attempts, so "delivered only" also lands on 22, but that's a coincidence
+and the rule itself is wrong. I added a test to separate the two rules.
 
 ---
 
 ## Repo map
 
 ```
-├── README.md                  ← this file (bridge, final SQL, surprises)
-├── DATA_DICTIONARY.md         ← original assignment data dictionary
-├── run_all.sh                 ← runs all query files + the test suite
-├── tests/
-│   └── test_reconciliation.py ← behavioral suite (stdlib only)
-├── generate_dataset.py        ← (from assignment) regenerates data/
-├── data/
-│   ├── comm_log.db            ← SQLite DB used by all queries
-│   ├── campaign.csv
-│   └── communication_log.csv
-└── queries/
-    ├── 01_diagnostics.sql     ← D1–D10 investigation checks
-    ├── 02_bridge_steps.sql    ← bridge steps 0–4, each runnable & labeled
-    ├── 03_target_base.sql     ← FINAL answer (22) + per-customer detail
-    └── 04_verify_ground_truth.sql ← independent cross-check + sensitivity
+├── README.md                     ← this file
+├── DATA_DICTIONARY.md            ← data dictionary, as provided
+├── generate_dataset.py           ← dataset generator, as provided
+├── data/                         ← comm_log.db + CSVs, unmodified
+├── queries/
+│   ├── 01_diagnostics.sql        ← D1–D10 investigation checks
+│   ├── 02_bridge_steps.sql       ← bridge steps 0–4, each runnable
+│   ├── 03_target_base.sql        ← FINAL answer (22) + per-customer detail
+│   └── 04_verify_ground_truth.sql← independent cross-check + sensitivity
+├── tests/test_reconciliation.py  ← 19 behavioral checks
+└── run_all.sh                    ← runs everything
 ```
