@@ -76,6 +76,9 @@ HAVING COUNT(*) > 1;
 -- [D8] Customers touched by more than one campaign in a chain (retry targets).
 --      Expect: C2 (9001→9002), C3 (9001→9002→9003), D1 (9201→9202).
 --      Each chain must collapse to ONE counted send per customer.
+--      D7 + D8 together explain the step-3 overshoot: of the 5 rows that
+--      COUNT(DISTINCT customer_id) removes, 4 are retries (D8, correctly
+--      removed) and 1 is C20's standalone repeat (D7, wrongly removed).
 SELECT customer_id, GROUP_CONCAT(communication_id) AS campaigns_tried,
        COUNT(*) AS attempts
 FROM communication_log
@@ -84,11 +87,25 @@ GROUP BY customer_id
 HAVING COUNT(DISTINCT communication_id) > 1
 ORDER BY customer_id;
 
--- [D9] Do failed (1100) rows ever end a customer's story with no retry?
---      Context check only: failures that stay failed within an eligible chain
---      simply contribute 0 qualifying sends. Expect: none — every 1100 inside
---      an eligible chain is followed by a delivered retry (or is itself retried).
-SELECT l.id, l.communication_id, l.customer_id, l.delivery_status
+-- [D9] Where are the failed (1100) rows, and what happened next?
+--      Expect: 4 rows (ids 2, 4, 5, 25) — C2@9001, C3@9001, C3@9002, D1@9201.
+--      Every one is the SAME retry-family customer as a later attempt, so the
+--      4 failures are exactly the 4 retry repeats the chain collapse removes.
+--      That overlap is why "filter to delivered" also happens to give 22 here
+--      (checked explicitly in 04_verify_ground_truth.sql, part 2).
+SELECT l.id, l.communication_id, l.customer_id, l.delivery_status,
+       (SELECT GROUP_CONCAT(n.communication_id || ':' || n.delivery_status, ' ')
+        FROM communication_log n
+        WHERE n.customer_id = l.customer_id AND n.id > l.id) AS later_attempts
 FROM communication_log l
 WHERE l.delivery_status = 1100
 ORDER BY l.id;
+
+-- [D10] Timing and billing columns — anything hiding there?
+--      Expect: sent_time = scheduled_time on every row; credit_used = 1 on
+--      every row (30 credits billed, incl. the 4 failures and 9004's 4 sends).
+SELECT SUM(sent_time <> scheduled_time) AS time_mismatches,
+       SUM(credit_used) AS credits_billed,
+       SUM(CASE WHEN communication_id = 9004 THEN credit_used END) AS credits_on_9004,
+       SUM(CASE WHEN delivery_status = 1100 THEN credit_used END) AS credits_on_failures
+FROM communication_log;

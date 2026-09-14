@@ -68,9 +68,12 @@ def py_root(campaigns, cid):
         cid = p
 
 
-def in_scope(r):
-    return (r["merchant_id"] == "501" and r["communication_type"] == "2"
-            and "2026-10-01" <= r["sent_time"] < "2026-11-01")
+def in_scope(r, camp_by_id):
+    c = camp_by_id[r["communication_id"]]
+    return (r["merchant_id"] == "501" and c["merchant_id"] == "501"
+            and r["communication_type"] == "2"
+            and "2026-10-01" <= r["sent_time"] < "2026-11-01"
+            and "Diwali" in c["name"])
 
 
 def family_sizes(campaigns):
@@ -80,37 +83,38 @@ def family_sizes(campaigns):
     return sizes
 
 
+def eligible_sends(campaigns, log):
+    """In-scope sends under reportable campaigns (bridge step 2)."""
+    camp_by_id = {c["id"]: c for c in campaigns}
+    return [r for r in log
+            if in_scope(r, camp_by_id) and eligible(camp_by_id[r["communication_id"]])]
+
+
 def qualifying_units(campaigns, log):
     """One entry per qualifying send:
-       family  -> (root, customer, 1 unit)
-       standalone -> one unit PER delivered send (keyed by log row id)."""
+       family     -> (root, customer): one unit however many attempts
+       standalone -> one unit PER send (keyed by log row id)."""
     sizes = family_sizes(campaigns)
-    camp_by_id = {c["id"]: c for c in campaigns}
     units = set()
-    for r in log:
-        cid = int(r["communication_id"])
-        if in_scope(r) and r["delivery_status"] == "900" and eligible(camp_by_id[str(cid)]):
-            root = str(py_root(campaigns, cid))
-            if sizes[int(root)] > 1:
-                units.add((root, r["customer_id"]))
-            else:
-                units.add((r["id"], r["customer_id"]))
+    for r in eligible_sends(campaigns, log):
+        root = str(py_root(campaigns, int(r["communication_id"])))
+        if sizes[int(root)] > 1:
+            units.add((root, r["customer_id"]))
+        else:
+            units.add((r["id"], r["customer_id"]))
     return units
 
 
 def qualifying_detail(campaigns, log):
-    """Aggregated per (root, customer): (delivered_sends, counts_as),
+    """Aggregated per (root, customer): (attempts, counts_as),
        mirroring the detail block of queries/03_target_base.sql."""
     sizes = family_sizes(campaigns)
-    camp_by_id = {c["id"]: c for c in campaigns}
     agg = {}
-    for r in log:
-        cid = int(r["communication_id"])
-        if in_scope(r) and r["delivery_status"] == "900" and eligible(camp_by_id[str(cid)]):
-            root = str(py_root(campaigns, cid))
-            key = (root, r["customer_id"])
-            sends, _ = agg.get(key, (0, 0))
-            agg[key] = (sends + 1, 0)  # counts_as fixed up below
+    for r in eligible_sends(campaigns, log):
+        root = str(py_root(campaigns, int(r["communication_id"])))
+        key = (root, r["customer_id"])
+        sends, _ = agg.get(key, (0, 0))
+        agg[key] = (sends + 1, 0)  # counts_as fixed up below
     out = set()
     for (root, cust), (sends, _) in agg.items():
         counts_as = 1 if sizes[int(root)] > 1 else sends
@@ -128,29 +132,22 @@ def rederive_bridge():
 
     step0 = len(log)
 
-    scoped = [r for r in log if in_scope(r)]
+    scoped = [r for r in log if in_scope(r, camp_by_id)]
     step1 = len(scoped)
 
-    gated = [r for r in scoped if eligible(camp_by_id[r["communication_id"]])]
+    gated = eligible_sends(campaigns, log)
     step2 = len(gated)
 
-    delivered = [r for r in gated if r["delivery_status"] == "900"]
-    step3 = len(delivered)
+    # WRONG TURN: global distinct customers — also merges C20's standalone pair.
+    step3 = len({r["customer_id"] for r in gated})
 
     step4 = len(qualifying_units(campaigns, log))
 
-    # WRONG TURN: dedupe EVERYTHING by (root, customer) — merges C20's pair.
-    sizes = family_sizes(campaigns)
-    everything = {(str(py_root(campaigns, int(r["communication_id"]))), r["customer_id"])
-                  for r in delivered}
-    # (everything collapses by root; for standalone 9101 root==itself)
-    step5 = len(everything)
-
-    return {0: step0, 1: step1, 2: step2, 3: step3, 4: step4, 5: step5, 6: step4}
+    return {0: step0, 1: step1, 2: step2, 3: step3, 4: step4}
 
 
 def test_layer_a():
-    expected = {0: 30, 1: 30, 2: 26, 3: 22, 4: 22, 5: 21, 6: 22}
+    expected = {0: 30, 1: 30, 2: 26, 3: 21, 4: 22}
     got = rederive_bridge()
     for step, want in expected.items():
         check(f"A: bridge step {step} re-derived from CSVs == {want}",
@@ -186,14 +183,14 @@ def parse_metric_value(stdout):
 
 def parse_detail_rows(stdout):
     """Detail rows in .mode column look like:
-         9101  Diwali Flash Sale - Standalone  standalone  C20  2  2
-       Fields are separated by 2+ spaces; names contain single spaces only."""
+         9101  Diwali Flash Sale - Standalone  standalone  C20  2  9101:900 9101:900  2
+       Fields are separated by 2+ spaces; names/paths contain single spaces only."""
     import re
     rows = set()
     for line in stdout.splitlines():
         parts = [p for p in re.split(r"\s{2,}", line.strip()) if p]
-        if len(parts) == 6 and parts[0].isdigit() and parts[2] in ("retry family", "standalone"):
-            rows.add((parts[0], parts[3], int(parts[4]), int(parts[5])))
+        if len(parts) == 7 and parts[0].isdigit() and parts[2] in ("retry family", "standalone"):
+            rows.add((parts[0], parts[3], int(parts[4]), int(parts[6])))
     return rows
 
 
@@ -215,7 +212,7 @@ def test_layer_b():
 
     sizes = family_sizes(campaigns)
     fam = sum(1 for (r, cu, s, ca) in py_detail if sizes[int(r)] > 1)
-    standalone = sum(s for (r, cu, s, ca) in py_detail if sizes[int(r)] == 1)
+    standalone = sum(ca for (r, cu, s, ca) in py_detail if sizes[int(r)] == 1)
     check("B: split is 15 family units + 7 standalone units = 22",
           fam == 15 and standalone == 7,
           f"family={fam} standalone={standalone}")
@@ -247,7 +244,7 @@ MUTATIONS = [
     ("delete all 1100 failures",
      sql("DELETE FROM communication_log WHERE delivery_status = 1100"),
      22,
-     "failures were never counted, so removing them is a no-op (step 3 honesty check)"),
+     "every failure is a retry repeat already absorbed by the chain collapse"),
 
     ("mark 9004 approved",
      sql("UPDATE campaign SET creation_status='approved' WHERE id=9004"),
@@ -265,18 +262,29 @@ MUTATIONS = [
          "'approved', 'processed')"),
      21,
      "turning 9101 into a family collapses C20's two sends — the wrong-turn "
-     "number; proves the +1 for standalone repeats is load-bearing (steps 5-6)"),
+     "number; proves the +1 for standalone repeats is load-bearing (steps 3-4)"),
 
     ("detach 9003 from the Cart Recovery chain",
      sql("UPDATE campaign SET parent_id=NULL WHERE id=9003"),
-     22,
-     "invariance: C3 delivered exactly once via 9003, so detaching it moves her "
-     "unit to a standalone family without duplicating or dropping it (step 4)"),
+     23,
+     "the parent_id link is load-bearing: detached, 9003 is its own "
+     "communication, so C3 counts once in family 9001 AND once in 9003 (step 4)"),
 
     ("move C20's second send to September",
      sql("UPDATE communication_log SET sent_time='2026-09-20 10:00:00' WHERE id=19"),
      21,
      "the October scope filter is real and enforced (bridge step 1, -1)"),
+
+    ("rename 9101 to a non-Diwali campaign",
+     sql("UPDATE campaign SET name='Flash Sale - Standalone' WHERE id=9101"),
+     15,
+     "the Diwali scope filter is real and enforced (bridge step 1, -7)"),
+
+    ("a standalone send fails (C21 on 9101 -> 1100)",
+     sql("UPDATE communication_log SET delivery_status=1100 WHERE id=20"),
+     22,
+     "documented assumption: delivery outcome is not a filter — every "
+     "standalone send is its own event (see 04 part 2 for the alternative)"),
 ]
 
 
@@ -286,20 +294,29 @@ def test_layer_c():
         check(f"C: mutation [{name}] -> {expected} ({why})",
               got == expected, f"got {got}")
 
-    # Targeted outcome mutation: C3's only delivered attempt (row id 6, on 9003)
-    # is flipped to a failure. She then has no delivered send anywhere in her
-    # chain and must stop counting entirely: 22 - 1 = 21.
-    def fail_c3_last_attempt(conn):
-        conn.execute("UPDATE communication_log SET delivery_status=1100 WHERE id=6")
+    # Wrong-model guard: inject a retry that ALSO delivers (C2 gets a second
+    # delivered attempt on 9002 — a duplicate delivery inside family A).
+    # The shipped rule still counts C2 once (22); a "filter to delivered"
+    # model with no chain collapse would say 23. Proves the delivery filter
+    # is not a substitute for the collapse.
+    def c2_double_delivered(conn):
+        conn.execute("UPDATE communication_log SET delivery_status=900 WHERE id=2")
 
-    got = run_final_value(mutated_db(fail_c3_last_attempt))
-    check("C: mutation [C3's only delivered attempt fails -> 21] "
-          "(a customer never delivered anywhere must not count)",
-          got == 21, f"got {got}")
+    db = mutated_db(c2_double_delivered)
+    got = run_final_value(db)
+    conn = sqlite3.connect(db)
+    delivered_only = conn.execute(
+        "SELECT COUNT(*) FROM communication_log l JOIN campaign c "
+        "ON c.id = l.communication_id WHERE c.creation_status = 'approved' "
+        "AND l.delivery_status = 900").fetchone()[0]
+    conn.close()
+    check("C: mutation [C2 delivered on both 9001 and 9002 -> 22, "
+          "delivered-filter model would say 23]",
+          got == 22 and delivered_only == 23,
+          f"shipped={got} delivered_only={delivered_only}")
 
-    # Targeted collapse mutation: give family A a second delivered attempt for
-    # C2 (a new 9003 row, delivered). The family must still count C2 once:
-    # 22 + 0 = 22. Proves the collapse actually deduplicates within a chain.
+    # Targeted collapse mutation: give family A a third attempt for C2
+    # (a new 9003 row). The family must still count C2 once: 22 + 0 = 22.
     def deliver_c2_twice(conn):
         conn.execute(
             "INSERT INTO communication_log VALUES "

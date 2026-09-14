@@ -11,7 +11,7 @@ step() { printf '\n\033[1m== %s ==\033[0m\n' "$1"; }
 step "Diagnostics"
 sqlite3 "$DB" < queries/01_diagnostics.sql
 
-step "Reconciliation bridge (naive 30 -> final 22, incl. one documented wrong turn)"
+step "Reconciliation bridge (naive 30 -> final 22, incl. one documented wrong turn at 21)"
 sqlite3 "$DB" < queries/02_bridge_steps.sql
 
 step "Final answer: target_base"
@@ -20,5 +20,5 @@ sqlite3 "$DB" < queries/03_target_base.sql
 step "Independent cross-check (must PASS)"
 sqlite3 "$DB" < queries/04_verify_ground_truth.sql
 
-step "Behavioral test suite (19 checks: re-derivation, set equality, mutations)"
+step "Behavioral test suite (re-derivation, set equality, mutations)"
 python3 tests/test_reconciliation.py
