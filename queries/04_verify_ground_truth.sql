@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Ankan Ghosh
+# All rights reserved.
+
 -- ============================================================================
 -- 04_verify_ground_truth.sql — independent cross-check + sensitivity check.
 -- Run:  sqlite3 data/comm_log.db < queries/04_verify_ground_truth.sql

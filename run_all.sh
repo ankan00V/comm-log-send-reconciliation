@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 Ankan Ghosh
+# All rights reserved.
+
 # Re-runs the whole reconciliation end-to-end against data/comm_log.db.
 # Usage: ./run_all.sh
 set -euo pipefail

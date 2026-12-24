@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Ankan Ghosh
+# All rights reserved.
+
 """
 Generates the synthetic raw dataset for the comm-log reconciliation take-home.
 

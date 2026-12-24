@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Ankan Ghosh
+# All rights reserved.
+
 -- ============================================================================
 -- 03_target_base.sql — final answer as ONE self-contained query.
 -- Run:  sqlite3 data/comm_log.db < queries/03_target_base.sql

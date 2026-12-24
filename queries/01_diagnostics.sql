@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Ankan Ghosh
+# All rights reserved.
+
 -- ============================================================================
 -- 01_diagnostics.sql — the investigation, in the order I ran it.
 -- Run:  sqlite3 data/comm_log.db < queries/01_diagnostics.sql

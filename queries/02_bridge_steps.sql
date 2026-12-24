@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Ankan Ghosh
+# All rights reserved.
+
 -- ============================================================================
 -- 02_bridge_steps.sql — the reconciliation bridge, one step at a time.
 -- Run:  sqlite3 data/comm_log.db < queries/02_bridge_steps.sql
